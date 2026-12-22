@@ -1,0 +1,38 @@
+name: approve-on-comment
+# A listed person comments "approve backmerge" on a back-merge PR, and the App approves it.
+on:
+  issue_comment:
+    types: [created]
+permissions: {}
+jobs:
+  approve:
+    if: >-
+      github.event.issue.pull_request && github.event.comment.body == 'approve backmerge' &&
+      contains(fromJSON(vars.APPROVERS), github.event.comment.user.login)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.APPROVER_APP_ID }}
+          private-key: ${{ secrets.APPROVER_PRIVATE_KEY }}
+      - name: Check the PR and approve it
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+          WHO: ${{ github.event.comment.user.login }}
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/$GH_REPO/pulls/$PR")"
+          sha="$(jq -r .head.sha <<<"$pr")"
+          refuse() { gh api "repos/$GH_REPO/issues/$PR/comments" -f body="Not approved: $1" >/dev/null; echo "refused: $1"; exit 0; }
+          jq -e '.state == "open"' <<<"$pr" >/dev/null || refuse "the PR is not open."
+          jq -e '.head.repo.full_name == .base.repo.full_name' <<<"$pr" >/dev/null || refuse "the branch is from a fork."
+          [[ "$(jq -r .head.ref <<<"$pr")" == *_backmerge_* ]] || refuse "this is not a back-merge PR."
+          [ "$(jq -r .mergeable <<<"$pr")" = true ] || refuse "the PR has a conflict, or GitHub is still checking it."
+          build="$(gh api "repos/$GH_REPO/actions/workflows/build.yml/runs?event=pull_request&head_sha=$sha" --jq '.workflow_runs[0].conclusion // ""')"
+          [ "$build" = success ] || refuse "the build has not passed for the latest commit."
+          gh api "repos/$GH_REPO/pulls/$PR/reviews" -f event=APPROVE -f commit_id="$sha" \
+            -f body="Approved on request of @$WHO. The build passed and there is no conflict." --jq .html_url
